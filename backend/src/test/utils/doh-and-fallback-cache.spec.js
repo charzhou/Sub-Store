@@ -112,6 +112,19 @@ describe('Built-in ECS DoH proxy & persistent fallback cache', function () {
                 '223.5.5.0',
             ),
         ).to.equal('223.5.5.0');
+
+        // IPv6 CF-Connecting-IP must NOT leak Cloudflare edge IPv4 from X-Real-IP
+        expect(
+            extractClientIpv4(
+                {
+                    'cf-connecting-ip': '240e:390:1234::1',
+                    'x-real-ip': '104.22.193.5',
+                    'x-forwarded-for': '240e:390:1234::1, 104.22.193.5',
+                },
+                '127.0.0.1',
+                '223.5.5.0',
+            ),
+        ).to.equal('223.5.5.0');
     });
 
     it('injects /24 ECS into plain and existing-OPT DNS packets without duplicating', function () {

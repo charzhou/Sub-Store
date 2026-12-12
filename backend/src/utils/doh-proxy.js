@@ -71,17 +71,32 @@ export function extractClientIpv4(headers = {}, remoteAddress = '', fallbackIp =
         return Array.isArray(val) ? val[0] : val;
     };
 
-    const candidates = [];
+    const fallback = () => {
+        const fb = fallbackIp || readEnv('SUB_STORE_DOH_FALLBACK_ECS') || DEFAULT_FALLBACK_ECS;
+        return parseIpv4(fb) ? fb.trim() : null;
+    };
+
+    // Behind Cloudflare, CF-Connecting-IP is the authoritative client IP.
+    // If the client connected over IPv6, do not fall through to X-Real-IP (which is Cloudflare's edge IPv4).
     const cfIp = getHeader('cf-connecting-ip');
-    if (cfIp) candidates.push(cfIp);
-    const realIp = getHeader('x-real-ip');
-    if (realIp) candidates.push(realIp);
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+        if (isPublicIpv4(cfIp)) {
+            return cfIp.trim().replace(/^::ffff:/i, '');
+        }
+        if (cfIp.includes(':')) {
+            return fallback();
+        }
+    }
+
+    const candidates = [];
     const xff = getHeader('x-forwarded-for');
     if (typeof xff === 'string') {
         for (const item of xff.split(',')) {
             if (item.trim()) candidates.push(item.trim());
         }
     }
+    const realIp = getHeader('x-real-ip');
+    if (realIp) candidates.push(realIp);
     if (remoteAddress) candidates.push(remoteAddress);
 
     for (const ip of candidates) {
@@ -90,8 +105,7 @@ export function extractClientIpv4(headers = {}, remoteAddress = '', fallbackIp =
         }
     }
 
-    const fb = fallbackIp || readEnv('SUB_STORE_DOH_FALLBACK_ECS') || DEFAULT_FALLBACK_ECS;
-    return parseIpv4(fb) ? fb.trim() : null;
+    return fallback();
 }
 
 function skipDnsName(buf, offset) {

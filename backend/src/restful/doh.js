@@ -38,10 +38,14 @@ async function handleDoh(req, res) {
         return;
     }
 
-    const clientIp = extractClientIpv4(
-        req.headers || {},
-        req.socket?.remoteAddress || req.ip || '',
-    );
+    const queryEcs = typeof req.query?.ecs === 'string' ? req.query.ecs.trim() : '';
+    const clientIp =
+        queryEcs && extractClientIpv4({}, queryEcs, '')
+            ? queryEcs
+            : extractClientIpv4(
+                  req.headers || {},
+                  req.socket?.remoteAddress || req.ip || '',
+              );
     const selfHost = req.headers?.host || '';
 
     const result = await resolveDohQuery(queryBuf, {
