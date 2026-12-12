@@ -5,6 +5,14 @@ import { getPolicyDescriptor } from '@/utils';
 import resourceCache from '@/utils/resource-cache';
 import headersResourceCache from '@/utils/headers-resource-cache';
 import {
+    extractProxyServerNameserversFromYaml,
+    recordDiscoveredUpstreams,
+} from '@/utils/doh-proxy';
+import {
+    readFallbackEntry,
+    saveFallbackEntry,
+} from '@/utils/fallback-cache';
+import {
     getFlowField,
     getFlowHeaders,
     parseFlowHeaders,
@@ -419,9 +427,11 @@ export default async function download(
                 throw new Error(`statusCode: ${statusCode}`);
             }
 
+            let latestFlowInfo = null;
             if (headers) {
                 const flowInfo = getFlowField(headers);
                 if (flowInfo) {
+                    latestFlowInfo = flowInfo;
                     headersResourceCache.set(
                         id,
                         flowInfo,
@@ -438,6 +448,15 @@ export default async function download(
                 preprocess,
                 url: safeUrl,
             });
+            if (isNode && result.shouldCache) {
+                const discoveredDohs = extractProxyServerNameserversFromYaml(body);
+                if (discoveredDohs.length > 0) {
+                    recordDiscoveredUpstreams(discoveredDohs);
+                }
+                if (!$arguments?.noStaleFallback) {
+                    saveFallbackEntry(id, { body, flowInfo: latestFlowInfo });
+                }
+            }
             let shouldCache = true;
             if (cacheThreshold) {
                 const size = body.length / 1024;
@@ -482,6 +501,33 @@ export default async function download(
                     );
                     return formatDownloadResult(
                         await finalizeDownloadedBody(cached, {
+                            ageSecretKey,
+                            preprocess,
+                            url: safeUrl,
+                        }),
+                        returnRaw,
+                    );
+                }
+            }
+            if (isNode && !$arguments?.noStaleFallback) {
+                const fallback = readFallbackEntry(id);
+                if (fallback) {
+                    $.info(
+                        `[FALLBACK CACHE] 无法下载 URL ${safeUrl}: ${
+                            e.message ?? e
+                        }，使用持久化兜底缓存 (cachedAt: ${fallback.updatedAt})`,
+                    );
+                    if (fallback.flowInfo) {
+                        headersResourceCache.set(
+                            id,
+                            fallback.flowInfo,
+                            $arguments?.headersCacheTtl
+                                ? $arguments?.headersCacheTtl * 1000
+                                : undefined,
+                        );
+                    }
+                    return formatDownloadResult(
+                        await finalizeDownloadedBody(fallback.body, {
                             ageSecretKey,
                             preprocess,
                             url: safeUrl,

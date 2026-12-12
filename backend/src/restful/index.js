@@ -31,6 +31,7 @@ import registerNodeInfoRoutes from './node-info';
 import registerParserRoutes from './parser';
 import registerLogRoutes from './logs';
 import registerAgeRoutes from './age';
+import registerDohRoutes from './doh';
 import { consumeShareToken } from './token';
 import { AGE_PUBLIC_KEY } from '@/utils/age';
 import getFs from '@/runtime/fs';
@@ -43,7 +44,7 @@ export function stripBackendPath(url, backendPath) {
 export function matchesBackendPath(path, backendPath, merge) {
     if (backendPath !== '/') return path.startsWith(backendPath);
     return (
-        /^\/(api|download|share)(\/|$)/.test(path) &&
+        /^\/(api|download|share|dns-query)(\/|$)/.test(path) &&
         (!merge || !path.startsWith('/share/'))
     );
 }
@@ -149,6 +150,7 @@ export default function serve() {
     registerParserRoutes($app);
     registerLogRoutes($app);
     registerAgeRoutes($app);
+    registerDohRoutes($app);
 
     $app.start();
 
@@ -378,8 +380,10 @@ export default function serve() {
             let be_api = '/api/';
             let be_download = '/download/';
             let be_share = '/share/';
+            let be_doh = '/dns-query';
             let be_download_rewrite = '';
             let be_api_rewrite = '';
+            let be_doh_rewrite = '';
             let be_share_rewrite = `${be_share}:type/:name`;
             let prefix = eval('process.env.SUB_STORE_BACKEND_PREFIX')
                 ? fe_be_path
@@ -396,6 +400,9 @@ export default function serve() {
                 be_download_rewrite = `${
                     fe_be_path === '/' ? '' : fe_be_path
                 }${be_download}`;
+                be_doh_rewrite = `${
+                    fe_be_path === '/' ? '' : fe_be_path
+                }${be_doh}`;
 
                 app.use(
                     be_share_rewrite,
@@ -453,6 +460,13 @@ export default function serve() {
                         changeOrigin: true,
                     }),
                 );
+                app.use(
+                    be_doh_rewrite,
+                    createProxyMiddleware({
+                        target: `http://127.0.0.1:${port}${prefix}${be_doh}`,
+                        changeOrigin: false,
+                    }),
+                );
             }
 
             app.use(staticFileMiddleware);
@@ -474,6 +488,9 @@ export default function serve() {
                     );
                     $.info(
                         `[FRONTEND -> BACKEND] ${fe_address}:${fe_port}${be_download_rewrite} -> ${host}:${port}${prefix}${be_download}`,
+                    );
+                    $.info(
+                        `[FRONTEND -> BACKEND] ${fe_address}:${fe_port}${be_doh_rewrite} -> ${host}:${port}${prefix}${be_doh}`,
                     );
                     $.info(
                         `[SHARE BACKEND] ${fe_address}:${fe_port}${be_share_rewrite}`,
