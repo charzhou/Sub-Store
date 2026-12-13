@@ -389,6 +389,9 @@ export default async function download(
             preprocess,
             url: safeUrl,
         });
+        if (isNode && result.shouldCache) {
+            recordSubscriptionDohMapping(cached);
+        }
         if (customCacheKey) {
             $.info(`URL ${safeUrl}\n写入自定义缓存 ${$arguments?.cacheKey}`);
             $.write(cached, customCacheKey);
