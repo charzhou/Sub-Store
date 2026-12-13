@@ -9,6 +9,35 @@ const DEFAULT_PUBLIC_UPSTREAMS = [
     'https://dns.alidns.com/dns-query',
     'https://doh.pub/dns-query',
 ];
+const PUBLIC_DOH_HOSTS = new Set([
+    'dns.alidns.com',
+    'doh.pub',
+    'sm2.doh.pub',
+    'dns.google',
+    'dns.google.com',
+    'cloudflare-dns.com',
+    'mozilla.cloudflare-dns.com',
+    'dns.quad9.net',
+    'doh.opendns.com',
+    '1.1.1.1',
+    '1.0.0.1',
+    '8.8.8.8',
+    '8.8.4.4',
+    '9.9.9.9',
+    '223.5.5.5',
+    '223.6.6.6',
+    '1.12.12.12',
+    '120.53.53.53',
+]);
+
+function isPublicDohUrl(urlStr) {
+    try {
+        const host = new URL(urlStr).hostname.toLowerCase();
+        return PUBLIC_DOH_HOSTS.has(host);
+    } catch {
+        return false;
+    }
+}
 const MAX_CACHE_ENTRIES = 1000;
 const MIN_CACHE_TTL_MS = 15 * 1000;
 const MAX_CACHE_TTL_MS = 120 * 1000;
@@ -373,7 +402,10 @@ export function loadDiscoveredUpstreams() {
 
 export function recordDiscoveredUpstreams(urls = []) {
     const valid = urls.filter(
-        (u) => typeof u === 'string' && u.startsWith('https://'),
+        (u) =>
+            typeof u === 'string' &&
+            u.startsWith('https://') &&
+            !isPublicDohUrl(u),
     );
     if (valid.length === 0) return;
 
@@ -381,8 +413,10 @@ export function recordDiscoveredUpstreams(urls = []) {
         const fs = getFs();
         const path = getPath();
         const filePath = getUpstreamsFilePath();
-        const existing = loadDiscoveredUpstreams();
-        // Put freshly discovered upstreams first while retaining prior ones as fallback
+        const existing = loadDiscoveredUpstreams().filter(
+            (u) => !isPublicDohUrl(u),
+        );
+        // Put freshly discovered private upstreams first while retaining prior ones as fallback
         const merged = [...new Set([...valid, ...existing])].slice(0, 32);
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
         fs.writeFileSync(filePath, JSON.stringify(merged, null, 2), 'utf8');
@@ -397,7 +431,9 @@ export function getCandidateUpstreams({ selfHost = '', explicitUpstreams = [] } 
         .split(',')
         .map((s) => s.trim())
         .filter((s) => s.startsWith('https://'));
-    const discovered = loadDiscoveredUpstreams();
+    const discovered = loadDiscoveredUpstreams().filter(
+        (u) => !isPublicDohUrl(u),
+    );
 
     const privateUpstreams = [...explicitUpstreams, ...envList, ...discovered];
     // Never fall back to public DoH when private airport upstreams exist,
@@ -452,6 +488,27 @@ export function clearDohRuntimeState() {
     preferredUpstream = null;
 }
 
+async function querySingleUpstream(upstream, b64Query, expectedQtype, timeoutMs, fetchImpl) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(`${upstream}?dns=${b64Query}`, {
+            method: 'GET',
+            headers: { Accept: 'application/dns-message' },
+            signal: controller.signal,
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+        const respBuf = Buffer.from(await resp.arrayBuffer());
+        const check = inspectDnsResponse(respBuf, expectedQtype);
+        if (!check.ok) throw new Error('Invalid or sinkholed DNS response');
+
+        return { upstream, respBuf, check };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export async function resolveDohQuery(
     dnsQueryBuf,
     {
@@ -464,6 +521,7 @@ export async function resolveDohQuery(
 ) {
     const rawQuery = Buffer.from(dnsQueryBuf);
     const question = extractDnsQuestion(rawQuery);
+    const expectedQtype = question?.qtype || 1;
     const cacheKey = getCacheKey(question, clientIp);
 
     if (cacheKey) {
@@ -485,54 +543,56 @@ export async function resolveDohQuery(
             ? upstreams
             : getCandidateUpstreams({ selfHost });
 
-    const ordered =
-        preferredUpstream && candidates.includes(preferredUpstream)
-            ? [
-                  preferredUpstream,
-                  ...candidates.filter((u) => u !== preferredUpstream),
-              ]
-            : candidates;
+    let winner = null;
 
-    for (const upstream of ordered) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // Fast path: try previously healthy upstream first
+    if (preferredUpstream && candidates.includes(preferredUpstream)) {
         try {
-            const resp = await fetchImpl(`${upstream}?dns=${b64Query}`, {
-                method: 'GET',
-                headers: { Accept: 'application/dns-message' },
-                signal: controller.signal,
-            });
-            if (!resp.ok) continue;
-
-            const respBuf = Buffer.from(await resp.arrayBuffer());
-            const check = inspectDnsResponse(respBuf, question?.qtype || 1);
-            if (!check.ok) continue;
-
-            preferredUpstream = upstream;
-            if (cacheKey) {
-                pruneCacheIfNeeded();
-                const ttlMs = Math.min(
-                    MAX_CACHE_TTL_MS,
-                    Math.max(MIN_CACHE_TTL_MS, check.minTtl * 1000),
-                );
-                responseCache.set(cacheKey, {
-                    body: respBuf,
-                    upstream,
-                    expiresAt: Date.now() + ttlMs,
-                });
-            }
-
-            return {
-                status: 200,
-                body: rewriteTransactionId(respBuf, rawQuery),
-                upstream,
-                cacheStatus: 'MISS',
-            };
+            winner = await querySingleUpstream(
+                preferredUpstream,
+                b64Query,
+                expectedQtype,
+                timeoutMs,
+                fetchImpl,
+            );
         } catch {
-            // Try next upstream
-        } finally {
-            clearTimeout(timer);
+            preferredUpstream = null;
         }
+    }
+
+    // Parallel probe across remaining candidates so dead upstreams never stall healthy ones
+    if (!winner && candidates.length > 0) {
+        try {
+            winner = await Promise.any(
+                candidates.map((u) =>
+                    querySingleUpstream(u, b64Query, expectedQtype, timeoutMs, fetchImpl),
+                ),
+            );
+        } catch {
+            winner = null;
+        }
+    }
+
+    if (winner) {
+        preferredUpstream = winner.upstream;
+        if (cacheKey) {
+            pruneCacheIfNeeded();
+            const ttlMs = Math.min(
+                MAX_CACHE_TTL_MS,
+                Math.max(MIN_CACHE_TTL_MS, winner.check.minTtl * 1000),
+            );
+            responseCache.set(cacheKey, {
+                body: winner.respBuf,
+                upstream: winner.upstream,
+                expiresAt: Date.now() + ttlMs,
+            });
+        }
+        return {
+            status: 200,
+            body: rewriteTransactionId(winner.respBuf, rawQuery),
+            upstream: winner.upstream,
+            cacheStatus: 'MISS',
+        };
     }
 
     return {

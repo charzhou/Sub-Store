@@ -221,7 +221,11 @@ describe('Built-in ECS DoH proxy & persistent fallback cache', function () {
     it('does not mix public DoH into candidate list when private upstreams exist', function () {
         expect(getCandidateUpstreams()).to.include('https://dns.alidns.com/dns-query');
 
-        recordDiscoveredUpstreams(['https://private-doh.test/dns-query']);
+        recordDiscoveredUpstreams([
+            'https://doh.pub/dns-query',
+            'https://dns.alidns.com/dns-query',
+            'https://private-doh.test/dns-query',
+        ]);
         const list = getCandidateUpstreams({ selfHost: 'self.test' });
         expect(list).to.deep.equal(['https://private-doh.test/dns-query']);
     });
