@@ -29,6 +29,12 @@ const PUBLIC_DOH_HOSTS = new Set([
     '1.12.12.12',
     '120.53.53.53',
 ]);
+const MAX_CACHE_ENTRIES = 1000;
+const MIN_CACHE_TTL_MS = 15 * 1000;
+const MAX_CACHE_TTL_MS = 120 * 1000;
+
+const responseCache = new Map();
+const preferredByPool = new Map();
 
 function isPublicDohUrl(urlStr) {
     try {
@@ -38,12 +44,6 @@ function isPublicDohUrl(urlStr) {
         return false;
     }
 }
-const MAX_CACHE_ENTRIES = 1000;
-const MIN_CACHE_TTL_MS = 15 * 1000;
-const MAX_CACHE_TTL_MS = 120 * 1000;
-
-const responseCache = new Map();
-let preferredUpstream = null;
 
 function readEnv(name) {
     try {
@@ -106,7 +106,7 @@ export function extractClientIpv4(headers = {}, remoteAddress = '', fallbackIp =
     };
 
     // Behind Cloudflare, CF-Connecting-IP is the authoritative client IP.
-    // If the client connected over IPv6, do not fall through to X-Real-IP (which is Cloudflare's edge IPv4).
+    // If the client connected over IPv6, do not fall through to X-Real-IP (Cloudflare edge IPv4).
     const cfIp = getHeader('cf-connecting-ip');
     if (typeof cfIp === 'string' && cfIp.trim()) {
         if (isPublicIpv4(cfIp)) {
@@ -380,24 +380,109 @@ export function extractProxyServerNameserversFromYaml(text) {
     return [...new Set(urls)];
 }
 
+function isHostname(value) {
+    if (typeof value !== 'string') return false;
+    const v = value.trim().toLowerCase();
+    if (!v || !v.includes('.') || v.includes(':') || parseIpv4(v)) return false;
+    return /^[a-z0-9.-]+$/.test(v);
+}
+
+/**
+ * Extracts unique proxy `server` hostnames from the `proxies:` section of a Clash/Mihomo YAML.
+ */
+export function extractProxyServersFromYaml(text) {
+    if (typeof text !== 'string' || !text.includes('proxies:')) return [];
+    const lines = text.split(/\r?\n/);
+    const servers = new Set();
+    let inProxies = false;
+
+    for (const line of lines) {
+        if (/^proxies\s*:/.test(line)) {
+            inProxies = true;
+            continue;
+        }
+        if (inProxies && line.length > 0 && !/^\s/.test(line) && !line.startsWith('#')) {
+            break;
+        }
+        if (!inProxies) continue;
+
+        const m = line.match(/(?:^|\s|[{,])server\s*:\s*['"]?([A-Za-z0-9._-]+)['"]?/);
+        if (m && isHostname(m[1])) {
+            servers.add(m[1].toLowerCase());
+        }
+    }
+    return [...servers];
+}
+
 function getUpstreamsFilePath() {
     const path = getPath();
     const baseDir = readEnv('SUB_STORE_DATA_BASE_PATH') || '.';
     return path.join(baseDir, 'doh-upstreams.json');
 }
 
-export function loadDiscoveredUpstreams() {
+function normalizeStore(raw) {
+    if (Array.isArray(raw)) {
+        return {
+            version: 2,
+            defaultUpstreams: raw.filter(
+                (u) => typeof u === 'string' && u.startsWith('https://') && !isPublicDohUrl(u),
+            ),
+            domainUpstreams: {},
+        };
+    }
+    if (raw && typeof raw === 'object') {
+        const defaultUpstreams = Array.isArray(raw.defaultUpstreams)
+            ? raw.defaultUpstreams.filter(
+                  (u) =>
+                      typeof u === 'string' &&
+                      u.startsWith('https://') &&
+                      !isPublicDohUrl(u),
+              )
+            : [];
+        const domainUpstreams = {};
+        if (raw.domainUpstreams && typeof raw.domainUpstreams === 'object') {
+            for (const [domain, urls] of Object.entries(raw.domainUpstreams)) {
+                if (!isHostname(domain) || !Array.isArray(urls)) continue;
+                const clean = [...new Set(urls.filter((u) => typeof u === 'string' && u.startsWith('https://')))];
+                if (clean.length > 0) {
+                    domainUpstreams[domain.toLowerCase()] = clean;
+                }
+            }
+        }
+        return { version: 2, defaultUpstreams, domainUpstreams };
+    }
+    return { version: 2, defaultUpstreams: [], domainUpstreams: {} };
+}
+
+export function loadDohRoutingStore() {
     try {
         const fs = getFs();
         const filePath = getUpstreamsFilePath();
-        if (!fs.existsSync(filePath)) return [];
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        return Array.isArray(parsed)
-            ? parsed.filter((u) => typeof u === 'string' && u.startsWith('https://'))
-            : [];
+        if (!fs.existsSync(filePath)) {
+            return { version: 2, defaultUpstreams: [], domainUpstreams: {} };
+        }
+        return normalizeStore(JSON.parse(fs.readFileSync(filePath, 'utf8')));
     } catch {
-        return [];
+        return { version: 2, defaultUpstreams: [], domainUpstreams: {} };
     }
+}
+
+function saveDohRoutingStore(store) {
+    try {
+        const fs = getFs();
+        const path = getPath();
+        const filePath = getUpstreamsFilePath();
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+        fs.renameSync(tmpPath, filePath);
+    } catch {
+        // Ignore persistence errors in non-Node or read-only runtimes
+    }
+}
+
+export function loadDiscoveredUpstreams() {
+    return loadDohRoutingStore().defaultUpstreams;
 }
 
 export function recordDiscoveredUpstreams(urls = []) {
@@ -409,43 +494,53 @@ export function recordDiscoveredUpstreams(urls = []) {
     );
     if (valid.length === 0) return;
 
-    try {
-        const fs = getFs();
-        const path = getPath();
-        const filePath = getUpstreamsFilePath();
-        const existing = loadDiscoveredUpstreams().filter(
-            (u) => !isPublicDohUrl(u),
-        );
-        // Put freshly discovered private upstreams first while retaining prior ones as fallback
-        const merged = [...new Set([...valid, ...existing])].slice(0, 32);
-        fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        fs.writeFileSync(filePath, JSON.stringify(merged, null, 2), 'utf8');
-    } catch {
-        // Ignore persistence errors in non-Node or read-only runtimes
-    }
+    const store = loadDohRoutingStore();
+    store.defaultUpstreams = [...new Set([...valid, ...store.defaultUpstreams])].slice(0, 32);
+    saveDohRoutingStore(store);
 }
 
-export function getCandidateUpstreams({ selfHost = '', explicitUpstreams = [] } = {}) {
-    const envRaw = readEnv('SUB_STORE_DOH_UPSTREAMS') || '';
-    const envList = envRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s) => s.startsWith('https://'));
-    const discovered = loadDiscoveredUpstreams().filter(
-        (u) => !isPublicDohUrl(u),
-    );
+/**
+ * Learns per-node-domain DoH routing from a downloaded Clash/Mihomo subscription YAML.
+ * Each proxy server hostname in the subscription is bound to that subscription's own
+ * `proxy-server-nameserver` DoH list (or default public DoH if it declares none).
+ */
+export function recordSubscriptionDohMapping(yamlText) {
+    if (typeof yamlText !== 'string') return;
+    const servers = extractProxyServersFromYaml(yamlText);
+    const dohs = extractProxyServerNameserversFromYaml(yamlText);
+    if (servers.length === 0 && dohs.length === 0) return;
 
-    const privateUpstreams = [...explicitUpstreams, ...envList, ...discovered];
-    // Never fall back to public DoH when private airport upstreams exist,
-    // otherwise transient errors poison client caches with dummy public IPs.
-    const combined =
-        privateUpstreams.length > 0 ? privateUpstreams : DEFAULT_PUBLIC_UPSTREAMS;
+    const store = loadDohRoutingStore();
+    const privateDohs = dohs.filter((u) => !isPublicDohUrl(u));
+    if (privateDohs.length > 0) {
+        store.defaultUpstreams = [
+            ...new Set([...privateDohs, ...store.defaultUpstreams]),
+        ].slice(0, 32);
+    }
 
+    const effectiveForSub =
+        privateDohs.length > 0
+            ? privateDohs
+            : dohs.length > 0
+            ? dohs
+            : DEFAULT_PUBLIC_UPSTREAMS;
+
+    for (const host of servers) {
+        store.domainUpstreams[host] = [...new Set(effectiveForSub)];
+    }
+
+    saveDohRoutingStore(store);
+}
+
+function filterValidUpstreams(list, selfHost = '') {
     const normalizedSelfHost = (selfHost || '').toLowerCase().split(':')[0];
-    return [...new Set(combined)].filter((u) => {
+    return [...new Set(list)].filter((u) => {
         try {
             const parsed = new URL(u);
-            if (normalizedSelfHost && parsed.hostname.toLowerCase() === normalizedSelfHost) {
+            if (
+                normalizedSelfHost &&
+                parsed.hostname.toLowerCase() === normalizedSelfHost
+            ) {
                 return false;
             }
             return parsed.protocol === 'https:';
@@ -453,6 +548,44 @@ export function getCandidateUpstreams({ selfHost = '', explicitUpstreams = [] } 
             return false;
         }
     });
+}
+
+export function getCandidateUpstreams({
+    qname = '',
+    selfHost = '',
+    explicitUpstreams = [],
+} = {}) {
+    if (Array.isArray(explicitUpstreams) && explicitUpstreams.length > 0) {
+        return filterValidUpstreams(explicitUpstreams, selfHost);
+    }
+
+    const store = loadDohRoutingStore();
+    const normalizedQname = (qname || '').toLowerCase().replace(/\.$/, '');
+    if (normalizedQname && store.domainUpstreams[normalizedQname]?.length > 0) {
+        const mapped = filterValidUpstreams(
+            store.domainUpstreams[normalizedQname],
+            selfHost,
+        );
+        if (mapped.length > 0) return mapped;
+    }
+
+    const envRaw = readEnv('SUB_STORE_DOH_UPSTREAMS') || '';
+    const envList = envRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.startsWith('https://'));
+    if (envList.length > 0) {
+        return filterValidUpstreams(envList, selfHost);
+    }
+
+    // If no per-domain mapping matched, prefer public DoH when domains are mapped
+    // (normal unmapped domains), or discovered private DoH when no domain map exists yet.
+    const hasDomainMap = Object.keys(store.domainUpstreams).length > 0;
+    const fallback =
+        !hasDomainMap && store.defaultUpstreams.length > 0
+            ? store.defaultUpstreams
+            : DEFAULT_PUBLIC_UPSTREAMS;
+    return filterValidUpstreams(fallback, selfHost);
 }
 
 function getCacheKey(question, clientIp) {
@@ -485,10 +618,16 @@ function pruneCacheIfNeeded() {
 
 export function clearDohRuntimeState() {
     responseCache.clear();
-    preferredUpstream = null;
+    preferredByPool.clear();
 }
 
-async function querySingleUpstream(upstream, b64Query, expectedQtype, timeoutMs, fetchImpl) {
+async function querySingleUpstream(
+    upstream,
+    b64Query,
+    expectedQtype,
+    timeoutMs,
+    fetchImpl,
+) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -541,31 +680,42 @@ export async function resolveDohQuery(
     const candidates =
         Array.isArray(upstreams) && upstreams.length > 0
             ? upstreams
-            : getCandidateUpstreams({ selfHost });
+            : getCandidateUpstreams({
+                  qname: question?.name || '',
+                  selfHost,
+              });
 
+    const poolKey = candidates.join('|');
     let winner = null;
 
-    // Fast path: try previously healthy upstream first
-    if (preferredUpstream && candidates.includes(preferredUpstream)) {
+    // Fast path: try this pool's previously healthy upstream first
+    const sticky = preferredByPool.get(poolKey);
+    if (sticky && candidates.includes(sticky)) {
         try {
             winner = await querySingleUpstream(
-                preferredUpstream,
+                sticky,
                 b64Query,
                 expectedQtype,
                 timeoutMs,
                 fetchImpl,
             );
         } catch {
-            preferredUpstream = null;
+            preferredByPool.delete(poolKey);
         }
     }
 
-    // Parallel probe across remaining candidates so dead upstreams never stall healthy ones
+    // Parallel probe across pool candidates so dead upstreams never stall healthy ones
     if (!winner && candidates.length > 0) {
         try {
             winner = await Promise.any(
                 candidates.map((u) =>
-                    querySingleUpstream(u, b64Query, expectedQtype, timeoutMs, fetchImpl),
+                    querySingleUpstream(
+                        u,
+                        b64Query,
+                        expectedQtype,
+                        timeoutMs,
+                        fetchImpl,
+                    ),
                 ),
             );
         } catch {
@@ -574,7 +724,7 @@ export async function resolveDohQuery(
     }
 
     if (winner) {
-        preferredUpstream = winner.upstream;
+        preferredByPool.set(poolKey, winner.upstream);
         if (cacheKey) {
             pruneCacheIfNeeded();
             const ttlMs = Math.min(

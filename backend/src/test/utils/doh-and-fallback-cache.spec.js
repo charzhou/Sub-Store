@@ -8,10 +8,12 @@ import {
     clearDohRuntimeState,
     extractClientIpv4,
     extractProxyServerNameserversFromYaml,
+    extractProxyServersFromYaml,
     getCandidateUpstreams,
     injectEcs,
     inspectDnsResponse,
     recordDiscoveredUpstreams,
+    recordSubscriptionDohMapping,
     resolveDohQuery,
 } from '@/utils/doh-proxy';
 import { readFallbackEntry, saveFallbackEntry } from '@/utils/fallback-cache';
@@ -228,6 +230,78 @@ describe('Built-in ECS DoH proxy & persistent fallback cache', function () {
         ]);
         const list = getCandidateUpstreams({ selfHost: 'self.test' });
         expect(list).to.deep.equal(['https://private-doh.test/dns-query']);
+    });
+
+    it('extracts proxy server hostnames and routes each domain to its own subscription DoH', async function () {
+        const ranchoYaml = `dns:
+  proxy-server-nameserver: ['https://private-rancho.test/dns-query']
+proxies:
+  - { name: 'HK 01', type: anytls, server: node-a.rancho.test, port: 443 }
+  - { name: 'Raw IP', type: ss, server: 1.2.3.4, port: 443 }
+proxy-groups:
+  - name: Proxy
+    type: select
+`;
+        const cnixYaml = `dns:
+  proxy-server-nameserver:
+    - https://doh.pub/dns-query
+    - https://dns.alidns.com/dns-query
+proxies:
+  - name: 'CNIX HK'
+    type: trojan
+    server: hk01.cnix.test
+    port: 443
+`;
+
+        expect(extractProxyServersFromYaml(ranchoYaml)).to.deep.equal([
+            'node-a.rancho.test',
+        ]);
+        expect(extractProxyServersFromYaml(cnixYaml)).to.deep.equal([
+            'hk01.cnix.test',
+        ]);
+
+        recordSubscriptionDohMapping(ranchoYaml);
+        recordSubscriptionDohMapping(cnixYaml);
+
+        expect(
+            getCandidateUpstreams({ qname: 'node-a.rancho.test' }),
+        ).to.deep.equal(['https://private-rancho.test/dns-query']);
+        expect(
+            getCandidateUpstreams({ qname: 'hk01.cnix.test' }),
+        ).to.deep.equal([
+            'https://doh.pub/dns-query',
+            'https://dns.alidns.com/dns-query',
+        ]);
+        // Unmapped domain falls back to public DoH
+        expect(
+            getCandidateUpstreams({ qname: 'unmapped.example.com' }),
+        ).to.include('https://dns.alidns.com/dns-query');
+
+        // Verify live routing per domain
+        const seen = [];
+        const mockFetch = async (url) => {
+            seen.push(url);
+            const ip = url.startsWith('https://private-rancho.test')
+                ? '222.79.122.41'
+                : '123.253.226.243';
+            const body = makeAResponse(0x1234, 'x.test', ip, 60);
+            return { ok: true, status: 200, arrayBuffer: async () => body };
+        };
+
+        const rRancho = await resolveDohQuery(
+            makePlainQuery(0x1001, 'node-a.rancho.test'),
+            { clientIp: '61.241.212.1', fetchImpl: mockFetch },
+        );
+        expect(rRancho.upstream).to.equal('https://private-rancho.test/dns-query');
+
+        const rCnix = await resolveDohQuery(
+            makePlainQuery(0x1002, 'hk01.cnix.test'),
+            { clientIp: '61.241.212.1', fetchImpl: mockFetch },
+        );
+        expect([
+            'https://doh.pub/dns-query',
+            'https://dns.alidns.com/dns-query',
+        ]).to.include(rCnix.upstream);
     });
 
     it('persists and reads fallback subscription cache entries atomically', function () {

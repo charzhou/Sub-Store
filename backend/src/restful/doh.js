@@ -4,6 +4,7 @@ import {
     base64UrlDecode,
     extractClientIpv4,
     getCandidateUpstreams,
+    loadDohRoutingStore,
     resolveDohQuery,
 } from '@/utils/doh-proxy';
 
@@ -59,10 +60,20 @@ async function handleDoh(req, res) {
         return;
     }
 
+    let upstreamHost = '';
+    if (result.upstream) {
+        try {
+            upstreamHost = new URL(result.upstream).hostname;
+        } catch {
+            upstreamHost = '';
+        }
+    }
+
     res.set({
         'Content-Type': 'application/dns-message',
         'Cache-Control': 'max-age=60',
         'X-DoH-Cache': result.cacheStatus,
+        ...(upstreamHost ? { 'X-DoH-Upstream': upstreamHost } : {}),
         ...(clientIp ? { 'X-DoH-ECS': `${clientIp.split('.').slice(0, 3).join('.')}.0/24` } : {}),
     });
     res.status(200).send(result.body);
@@ -75,12 +86,15 @@ export default function register($app) {
     $app.post('/dns-query', handleDoh);
 
     $app.get('/api/utils/doh-upstreams', (req, res) => {
+        const store = loadDohRoutingStore();
         res.json({
             status: 'success',
             data: {
-                upstreams: getCandidateUpstreams({
+                defaultUpstreams: getCandidateUpstreams({
                     selfHost: req.headers?.host || '',
                 }),
+                domainCount: Object.keys(store.domainUpstreams).length,
+                domainUpstreams: store.domainUpstreams,
             },
         });
     });

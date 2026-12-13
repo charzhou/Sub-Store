@@ -4,10 +4,7 @@ import { hex_md5 } from '@/vendor/md5';
 import { getPolicyDescriptor } from '@/utils';
 import resourceCache from '@/utils/resource-cache';
 import headersResourceCache from '@/utils/headers-resource-cache';
-import {
-    extractProxyServerNameserversFromYaml,
-    recordDiscoveredUpstreams,
-} from '@/utils/doh-proxy';
+import { recordSubscriptionDohMapping } from '@/utils/doh-proxy';
 import {
     readFallbackEntry,
     saveFallbackEntry,
@@ -449,10 +446,7 @@ export default async function download(
                 url: safeUrl,
             });
             if (isNode && result.shouldCache) {
-                const discoveredDohs = extractProxyServerNameserversFromYaml(body);
-                if (discoveredDohs.length > 0) {
-                    recordDiscoveredUpstreams(discoveredDohs);
-                }
+                recordSubscriptionDohMapping(body);
                 if (!$arguments?.noStaleFallback) {
                     saveFallbackEntry(id, { body, flowInfo: latestFlowInfo });
                 }
@@ -526,6 +520,7 @@ export default async function download(
                                 : undefined,
                         );
                     }
+                    recordSubscriptionDohMapping(fallback.body);
                     return formatDownloadResult(
                         await finalizeDownloadedBody(fallback.body, {
                             ageSecretKey,
