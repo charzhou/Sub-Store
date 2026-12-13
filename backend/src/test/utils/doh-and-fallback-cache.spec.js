@@ -8,8 +8,10 @@ import {
     clearDohRuntimeState,
     extractClientIpv4,
     extractProxyServerNameserversFromYaml,
+    getCandidateUpstreams,
     injectEcs,
     inspectDnsResponse,
+    recordDiscoveredUpstreams,
     resolveDohQuery,
 } from '@/utils/doh-proxy';
 import { readFallbackEntry, saveFallbackEntry } from '@/utils/fallback-cache';
@@ -214,6 +216,14 @@ describe('Built-in ECS DoH proxy & persistent fallback cache', function () {
         expect(r2.cacheStatus).to.equal('HIT');
         expect(r2.body.readUInt16BE(0)).to.equal(0xbbbb);
         expect(calls.length).to.equal(3);
+    });
+
+    it('does not mix public DoH into candidate list when private upstreams exist', function () {
+        expect(getCandidateUpstreams()).to.include('https://dns.alidns.com/dns-query');
+
+        recordDiscoveredUpstreams(['https://private-doh.test/dns-query']);
+        const list = getCandidateUpstreams({ selfHost: 'self.test' });
+        expect(list).to.deep.equal(['https://private-doh.test/dns-query']);
     });
 
     it('persists and reads fallback subscription cache entries atomically', function () {

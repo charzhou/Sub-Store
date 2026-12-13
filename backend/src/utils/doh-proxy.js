@@ -399,12 +399,11 @@ export function getCandidateUpstreams({ selfHost = '', explicitUpstreams = [] } 
         .filter((s) => s.startsWith('https://'));
     const discovered = loadDiscoveredUpstreams();
 
-    const combined = [
-        ...explicitUpstreams,
-        ...envList,
-        ...discovered,
-        ...DEFAULT_PUBLIC_UPSTREAMS,
-    ];
+    const privateUpstreams = [...explicitUpstreams, ...envList, ...discovered];
+    // Never fall back to public DoH when private airport upstreams exist,
+    // otherwise transient errors poison client caches with dummy public IPs.
+    const combined =
+        privateUpstreams.length > 0 ? privateUpstreams : DEFAULT_PUBLIC_UPSTREAMS;
 
     const normalizedSelfHost = (selfHost || '').toLowerCase().split(':')[0];
     return [...new Set(combined)].filter((u) => {
@@ -458,7 +457,7 @@ export async function resolveDohQuery(
     {
         clientIp = '',
         upstreams = null,
-        timeoutMs = 4000,
+        timeoutMs = 5000,
         selfHost = '',
         fetchImpl = globalThis.fetch,
     } = {},
