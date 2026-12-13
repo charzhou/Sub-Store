@@ -35,6 +35,37 @@ const MAX_CACHE_TTL_MS = 120 * 1000;
 
 const responseCache = new Map();
 const preferredByPool = new Map();
+const upstreamHealth = new Map();
+const runtimeStats = {
+    totalQueries: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    errors: 0,
+    lastQueryAt: null,
+};
+
+function recordUpstreamHealth(upstream, { ok, latencyMs = 0, error = '' }) {
+    const prev = upstreamHealth.get(upstream) || {
+        okCount: 0,
+        failCount: 0,
+        lastOkAt: null,
+        lastFailAt: null,
+        lastLatencyMs: null,
+        lastError: '',
+    };
+    const now = new Date().toISOString();
+    if (ok) {
+        prev.okCount += 1;
+        prev.lastOkAt = now;
+        prev.lastLatencyMs = latencyMs;
+        prev.lastError = '';
+    } else {
+        prev.failCount += 1;
+        prev.lastFailAt = now;
+        prev.lastError = String(error || 'failed');
+    }
+    upstreamHealth.set(upstream, prev);
+}
 
 function isPublicDohUrl(urlStr) {
     try {
@@ -617,8 +648,73 @@ function pruneCacheIfNeeded() {
 }
 
 export function clearDohRuntimeState() {
+    const cleared = responseCache.size;
     responseCache.clear();
     preferredByPool.clear();
+    upstreamHealth.clear();
+    runtimeStats.totalQueries = 0;
+    runtimeStats.cacheHits = 0;
+    runtimeStats.cacheMisses = 0;
+    runtimeStats.errors = 0;
+    runtimeStats.lastQueryAt = null;
+    return cleared;
+}
+
+export function flushDohCache() {
+    const cleared = responseCache.size;
+    responseCache.clear();
+    preferredByPool.clear();
+    return cleared;
+}
+
+export function getDohRuntimeStatus({ selfHost = '' } = {}) {
+    const store = loadDohRoutingStore();
+    const healthObj = {};
+    for (const [k, v] of upstreamHealth.entries()) {
+        healthObj[k] = v;
+    }
+    const stickyObj = {};
+    for (const [k, v] of preferredByPool.entries()) {
+        stickyObj[k] = v;
+    }
+    return {
+        defaultUpstreams: getCandidateUpstreams({ selfHost }),
+        discoveredPrivateUpstreams: store.defaultUpstreams,
+        domainCount: Object.keys(store.domainUpstreams).length,
+        domainUpstreams: store.domainUpstreams,
+        preferredByPool: stickyObj,
+        cacheEntries: responseCache.size,
+        stats: { ...runtimeStats },
+        upstreamHealth: healthObj,
+    };
+}
+
+export function buildDnsAQuery(domain, txId = 0x1234) {
+    const cleaned = String(domain || '').trim().replace(/\.$/, '');
+    if (!cleaned || !isHostname(cleaned)) return null;
+    const labels = [];
+    for (const part of cleaned.split('.')) {
+        const b = Buffer.from(part, 'ascii');
+        labels.push(Buffer.from([b.length]), b);
+    }
+    return Buffer.concat([
+        Buffer.from([
+            (txId >> 8) & 0xff,
+            txId & 0xff,
+            0x01,
+            0x00,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]),
+        ...labels,
+        Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01]),
+    ]);
 }
 
 async function querySingleUpstream(
@@ -630,19 +726,32 @@ async function querySingleUpstream(
 ) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const start = Date.now();
     try {
         const resp = await fetchImpl(`${upstream}?dns=${b64Query}`, {
             method: 'GET',
             headers: { Accept: 'application/dns-message' },
             signal: controller.signal,
         });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        if (!resp.ok) {
+            recordUpstreamHealth(upstream, { ok: false, error: `HTTP ${resp.status}` });
+            throw new Error(`HTTP ${resp.status}`);
+        }
 
         const respBuf = Buffer.from(await resp.arrayBuffer());
         const check = inspectDnsResponse(respBuf, expectedQtype);
-        if (!check.ok) throw new Error('Invalid or sinkholed DNS response');
+        if (!check.ok) {
+            recordUpstreamHealth(upstream, { ok: false, error: 'Invalid or sinkholed DNS response' });
+            throw new Error('Invalid or sinkholed DNS response');
+        }
 
+        recordUpstreamHealth(upstream, { ok: true, latencyMs: Date.now() - start });
         return { upstream, respBuf, check };
+    } catch (err) {
+        if (!err?.message?.startsWith('HTTP ') && err?.message !== 'Invalid or sinkholed DNS response') {
+            recordUpstreamHealth(upstream, { ok: false, error: err?.message || 'fetch error' });
+        }
+        throw err;
     } finally {
         clearTimeout(timer);
     }
@@ -658,6 +767,9 @@ export async function resolveDohQuery(
         fetchImpl = globalThis.fetch,
     } = {},
 ) {
+    runtimeStats.totalQueries += 1;
+    runtimeStats.lastQueryAt = new Date().toISOString();
+
     const rawQuery = Buffer.from(dnsQueryBuf);
     const question = extractDnsQuestion(rawQuery);
     const expectedQtype = question?.qtype || 1;
@@ -666,6 +778,7 @@ export async function resolveDohQuery(
     if (cacheKey) {
         const cached = responseCache.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
+            runtimeStats.cacheHits += 1;
             return {
                 status: 200,
                 body: rewriteTransactionId(cached.body, rawQuery),
@@ -724,6 +837,7 @@ export async function resolveDohQuery(
     }
 
     if (winner) {
+        runtimeStats.cacheMisses += 1;
         preferredByPool.set(poolKey, winner.upstream);
         if (cacheKey) {
             pruneCacheIfNeeded();
@@ -745,6 +859,7 @@ export async function resolveDohQuery(
         };
     }
 
+    runtimeStats.errors += 1;
     return {
         status: 502,
         body: Buffer.from('All upstream DoH servers failed'),

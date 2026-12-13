@@ -5,18 +5,27 @@ import path from 'path';
 import { afterEach, beforeEach, describe, it } from 'mocha';
 
 import {
+    buildDnsAQuery,
     clearDohRuntimeState,
     extractClientIpv4,
     extractProxyServerNameserversFromYaml,
     extractProxyServersFromYaml,
+    flushDohCache,
     getCandidateUpstreams,
+    getDohRuntimeStatus,
     injectEcs,
     inspectDnsResponse,
     recordDiscoveredUpstreams,
     recordSubscriptionDohMapping,
     resolveDohQuery,
 } from '@/utils/doh-proxy';
-import { readFallbackEntry, saveFallbackEntry } from '@/utils/fallback-cache';
+import {
+    clearAllFallbackEntries,
+    deleteFallbackEntry,
+    listFallbackEntries,
+    readFallbackEntry,
+    saveFallbackEntry,
+} from '@/utils/fallback-cache';
 
 function makePlainQuery(txId = 0x1234, domain = 'example.com') {
     const labels = [];
@@ -310,8 +319,15 @@ proxies:
         const ok = saveFallbackEntry('sub123', {
             body: 'proxies:\n  - {name: HK, type: ss}\n',
             flowInfo: 'upload=1; download=2; total=10',
+            url: 'https://example.com/sub?token=secret123',
         });
         expect(ok).to.equal(true);
+
+        const list = listFallbackEntries();
+        expect(list.length).to.equal(1);
+        expect(list[0].id).to.equal('sub123');
+        expect(list[0].url).to.equal('https://example.com/sub?token=***');
+        expect(list[0].hasFlowInfo).to.equal(true);
 
         const loaded = readFallbackEntry('sub123');
         expect(loaded).to.not.equal(null);
@@ -319,7 +335,39 @@ proxies:
         expect(loaded.flowInfo).to.equal('upload=1; download=2; total=10');
         expect(loaded.updatedAt).to.be.a('string');
 
+        expect(deleteFallbackEntry('sub123')).to.equal(true);
+        expect(listFallbackEntries()).to.deep.equal([]);
+
+        saveFallbackEntry('subA', { body: 'proxies: []' });
+        saveFallbackEntry('subB', { body: 'proxies: []' });
+        expect(clearAllFallbackEntries()).to.equal(2);
+
         process.env.SUB_STORE_DOWNLOAD_STALE_FALLBACK = 'false';
         expect(readFallbackEntry('sub123')).to.equal(null);
+    });
+
+    it('tracks DoH runtime status, upstream health, and flushes cache cleanly', async function () {
+        const q = buildDnsAQuery('node.example.com');
+        expect(q).to.not.equal(null);
+
+        const mockFetch = async () => ({
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => makeAResponse(0x1234, 'node.example.com', '222.79.122.41', 60),
+        });
+        await resolveDohQuery(q, {
+            clientIp: '61.241.212.1',
+            upstreams: ['https://healthy.test/dns-query'],
+            fetchImpl: mockFetch,
+        });
+
+        const status = getDohRuntimeStatus();
+        expect(status.stats.totalQueries).to.equal(1);
+        expect(status.stats.cacheMisses).to.equal(1);
+        expect(status.cacheEntries).to.equal(1);
+        expect(status.upstreamHealth['https://healthy.test/dns-query'].okCount).to.equal(1);
+
+        expect(flushDohCache()).to.equal(1);
+        expect(getDohRuntimeStatus().cacheEntries).to.equal(0);
     });
 });

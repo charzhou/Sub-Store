@@ -451,7 +451,7 @@ export default async function download(
             if (isNode && result.shouldCache) {
                 recordSubscriptionDohMapping(body);
                 if (!$arguments?.noStaleFallback) {
-                    saveFallbackEntry(id, { body, flowInfo: latestFlowInfo });
+                    saveFallbackEntry(id, { body, flowInfo: latestFlowInfo, url: safeUrl });
                 }
             }
             let shouldCache = true;

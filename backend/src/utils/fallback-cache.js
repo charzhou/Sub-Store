@@ -32,14 +32,28 @@ function getEntryPath(id) {
     return path.join(getFallbackDir(), `${safeId}.json`);
 }
 
+function maskUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return '';
+    try {
+        const u = new URL(rawUrl);
+        for (const k of ['token', 'key', 'secret', 'password']) {
+            if (u.searchParams.has(k)) u.searchParams.set(k, '***');
+        }
+        return u.toString();
+    } catch {
+        return rawUrl;
+    }
+}
+
 /**
  * Persists the last known good remote resource body to an isolated file under
  * `${SUB_STORE_DATA_BASE_PATH}/fallback-cache/<id>.json` using atomic rename.
  */
-export function saveFallbackEntry(id, { body, flowInfo = null } = {}) {
+export function saveFallbackEntry(id, { body, flowInfo = null, url = '' } = {}) {
     if (!isFallbackCacheEnabled()) return false;
     if (typeof body !== 'string' || body.length === 0) return false;
-    if (Buffer.byteLength(body, 'utf8') > MAX_FALLBACK_BYTES) return false;
+    const sizeBytes = Buffer.byteLength(body, 'utf8');
+    if (sizeBytes > MAX_FALLBACK_BYTES) return false;
 
     const entryPath = getEntryPath(id);
     if (!entryPath) return false;
@@ -51,6 +65,8 @@ export function saveFallbackEntry(id, { body, flowInfo = null } = {}) {
         const payload = JSON.stringify({
             body,
             flowInfo: flowInfo || null,
+            url: maskUrl(url),
+            sizeBytes,
             updatedAt: new Date().toISOString(),
         });
         const tmpPath = `${entryPath}.${process.pid}.${Date.now()}.tmp`;
@@ -81,4 +97,80 @@ export function readFallbackEntry(id) {
     } catch {
         return null;
     }
+}
+
+/**
+ * Lists metadata for all persisted fallback cache entries without returning full bodies.
+ */
+export function listFallbackEntries() {
+    const dir = getFallbackDir();
+    try {
+        const fs = getFs();
+        const path = getPath();
+        if (!fs.existsSync(dir)) return [];
+        const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
+        const items = [];
+        for (const file of files) {
+            const id = file.slice(0, -5);
+            try {
+                const parsed = JSON.parse(
+                    fs.readFileSync(path.join(dir, file), 'utf8'),
+                );
+                if (!parsed || typeof parsed.body !== 'string') continue;
+                items.push({
+                    id,
+                    url: parsed.url || '',
+                    sizeBytes:
+                        typeof parsed.sizeBytes === 'number'
+                            ? parsed.sizeBytes
+                            : Buffer.byteLength(parsed.body, 'utf8'),
+                    hasFlowInfo: Boolean(parsed.flowInfo),
+                    flowInfo: parsed.flowInfo || '',
+                    updatedAt: parsed.updatedAt || null,
+                });
+            } catch {
+                // Skip unreadable/corrupt file
+            }
+        }
+        return items.sort((a, b) =>
+            String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')),
+        );
+    } catch {
+        return [];
+    }
+}
+
+export function deleteFallbackEntry(id) {
+    const entryPath = getEntryPath(id);
+    if (!entryPath) return false;
+    try {
+        const fs = getFs();
+        if (!fs.existsSync(entryPath)) return false;
+        fs.unlinkSync(entryPath);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function clearAllFallbackEntries() {
+    const dir = getFallbackDir();
+    let removed = 0;
+    try {
+        const fs = getFs();
+        const path = getPath();
+        if (!fs.existsSync(dir)) return 0;
+        for (const file of fs.readdirSync(dir)) {
+            if (!file.endsWith('.json')) continue;
+            try {
+                fs.unlinkSync(path.join(dir, file));
+                removed += 1;
+            } catch {
+                // ignore
+            }
+        }
+    } catch {
+        // ignore
+    }
+    return removed;
 }
