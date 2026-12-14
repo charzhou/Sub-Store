@@ -790,6 +790,16 @@ export function buildDnsAQuery(domain, txId = 0x1234) {
     ]);
 }
 
+function buildFetchTarget(upstream, b64Query) {
+    const directUrl = `${upstream}?dns=${b64Query}`;
+    const relay = (readEnv('SUB_STORE_DOH_RELAY_URL') || '').trim();
+    if (relay && !isPublicDohUrl(upstream)) {
+        const sep = relay.includes('?') ? '&' : '?';
+        return `${relay}${sep}url=${encodeURIComponent(directUrl)}`;
+    }
+    return directUrl;
+}
+
 async function querySingleUpstream(
     upstream,
     b64Query,
@@ -801,7 +811,7 @@ async function querySingleUpstream(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const start = Date.now();
     try {
-        const resp = await fetchImpl(`${upstream}?dns=${b64Query}`, {
+        const resp = await fetchImpl(buildFetchTarget(upstream, b64Query), {
             method: 'GET',
             headers: { Accept: 'application/dns-message' },
             signal: controller.signal,

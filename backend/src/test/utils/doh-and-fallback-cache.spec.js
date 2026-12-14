@@ -480,4 +480,41 @@ proxies:
             }
         }
     });
+
+    it('routes private DoH queries through SUB_STORE_DOH_RELAY_URL while keeping public DoH direct', async function () {
+        const origRelay = process.env.SUB_STORE_DOH_RELAY_URL;
+        process.env.SUB_STORE_DOH_RELAY_URL = 'http://172.20.225.164:18053/relay';
+        try {
+            const seenUrls = [];
+            const mockFetch = async (url) => {
+                seenUrls.push(url);
+                return {
+                    ok: true,
+                    status: 200,
+                    arrayBuffer: async () =>
+                        makeAResponse(0x1234, 'relay.test', '222.79.122.41', 60),
+                };
+            };
+
+            await resolveDohQuery(makePlainQuery(0x4001, 'priv.test'), {
+                clientIp: '61.241.212.1',
+                upstreams: ['https://private-doh.test/dns-query'],
+                fetchImpl: mockFetch,
+            });
+            await resolveDohQuery(makePlainQuery(0x4002, 'pub.test'), {
+                clientIp: '61.241.212.1',
+                upstreams: ['https://doh.pub/dns-query'],
+                fetchImpl: mockFetch,
+            });
+
+            expect(seenUrls[0]).to.include('http://172.20.225.164:18053/relay?url=https%3A%2F%2Fprivate-doh.test');
+            expect(seenUrls[1]).to.match(/^https:\/\/doh\.pub\/dns-query\?dns=/);
+        } finally {
+            if (origRelay === undefined) {
+                delete process.env.SUB_STORE_DOH_RELAY_URL;
+            } else {
+                process.env.SUB_STORE_DOH_RELAY_URL = origRelay;
+            }
+        }
+    });
 });
