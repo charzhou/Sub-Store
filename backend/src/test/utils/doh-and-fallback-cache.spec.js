@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from 'mocha';
 
 import {
     buildDnsAQuery,
+    clampDnsResponseTtl,
     clearDohRuntimeState,
     extractClientIpv4,
     extractProxyServerNameserversFromYaml,
@@ -369,5 +370,114 @@ proxies:
 
         expect(flushDohCache()).to.equal(1);
         expect(getDohRuntimeStatus().cacheEntries).to.equal(0);
+    });
+
+    it('clamps short DNS TTLs, coalesces concurrent queries, and cools down failed upstreams', async function () {
+        // 1. TTL clamping
+        const shortResp = makeAResponse(0x1234, 'ttl.test', '222.79.122.41', 5);
+        const clamped = clampDnsResponseTtl(shortResp, 300);
+        expect(inspectDnsResponse(clamped, 1).minTtl).to.equal(300);
+
+        const longResp = makeAResponse(0x1234, 'ttl.test', '222.79.122.41', 900);
+        expect(inspectDnsResponse(clampDnsResponseTtl(longResp, 300), 1).minTtl).to.equal(900);
+
+        // 2. Singleflight coalescing: 5 concurrent requests -> 1 upstream fetch
+        let fetchCalls = 0;
+        const slowFetch = async () => {
+            fetchCalls += 1;
+            await new Promise((r) => setTimeout(r, 30));
+            return {
+                ok: true,
+                status: 200,
+                arrayBuffer: async () =>
+                    makeAResponse(0x1234, 'burst.test', '222.79.122.41', 5),
+            };
+        };
+
+        const results = await Promise.all(
+            [0x0001, 0x0002, 0x0003, 0x0004, 0x0005].map((tx) =>
+                resolveDohQuery(makePlainQuery(tx, 'burst.test'), {
+                    clientIp: '61.241.212.1',
+                    upstreams: ['https://singleflight.test/dns-query'],
+                    fetchImpl: slowFetch,
+                }),
+            ),
+        );
+        expect(fetchCalls).to.equal(1);
+        expect(results.map((r) => r.body.readUInt16BE(0))).to.deep.equal([
+            0x0001, 0x0002, 0x0003, 0x0004, 0x0005,
+        ]);
+        expect(inspectDnsResponse(results[0].body, 1).minTtl).to.equal(300);
+        expect(getDohRuntimeStatus().stats.coalescedHits).to.equal(4);
+
+        // 3. Cooldown backoff prevents hammering a failing/REFUSED upstream
+        let failCalls = 0;
+        const failFetch = async () => {
+            failCalls += 1;
+            return { ok: false, status: 403 };
+        };
+        const f1 = await resolveDohQuery(makePlainQuery(0x2001, 'down.test'), {
+            clientIp: '61.241.212.1',
+            upstreams: ['https://banned.test/dns-query'],
+            fetchImpl: failFetch,
+        });
+        expect(f1.status).to.equal(502);
+        expect(failCalls).to.equal(1);
+
+        // Immediate retry must be short-circuited by cooldown (no new fetch)
+        const f2 = await resolveDohQuery(makePlainQuery(0x2002, 'down.test'), {
+            clientIp: '61.241.212.1',
+            upstreams: ['https://banned.test/dns-query'],
+            fetchImpl: failFetch,
+        });
+        expect(f2.status).to.equal(502);
+        expect(failCalls).to.equal(1);
+    });
+
+    it('serves stale cached DNS answer when upstream starts failing', async function () {
+        const origMinTtl = process.env.SUB_STORE_DOH_MIN_TTL_SEC;
+        process.env.SUB_STORE_DOH_MIN_TTL_SEC = '0';
+        try {
+            let shouldFail = false;
+            const flakyFetch = async () => {
+                if (shouldFail) return { ok: false, status: 500 };
+                return {
+                    ok: true,
+                    status: 200,
+                    arrayBuffer: async () =>
+                        makeAResponse(0x1234, 'stale.test', '222.79.122.41', 1),
+                };
+            };
+
+            const r1 = await resolveDohQuery(makePlainQuery(0x3001, 'stale.test'), {
+                clientIp: '61.241.212.1',
+                upstreams: ['https://flaky.test/dns-query'],
+                fetchImpl: flakyFetch,
+            });
+            expect(r1.status).to.equal(200);
+            expect(r1.cacheStatus).to.equal('MISS');
+
+            // Wait >1s for 1s cache TTL to expire, then make upstream fail
+            await new Promise((r) => setTimeout(r, 1100));
+            shouldFail = true;
+
+            const r2 = await resolveDohQuery(makePlainQuery(0x3002, 'stale.test'), {
+                clientIp: '61.241.212.1',
+                upstreams: ['https://flaky.test/dns-query'],
+                fetchImpl: flakyFetch,
+            });
+            expect(r2.status).to.equal(200);
+            expect(r2.cacheStatus).to.equal('STALE');
+            expect(r2.body.readUInt16BE(0)).to.equal(0x3002);
+            expect(inspectDnsResponse(r2.body, 1).aRecords).to.deep.equal([
+                '222.79.122.41',
+            ]);
+        } finally {
+            if (origMinTtl === undefined) {
+                delete process.env.SUB_STORE_DOH_MIN_TTL_SEC;
+            } else {
+                process.env.SUB_STORE_DOH_MIN_TTL_SEC = origMinTtl;
+            }
+        }
     });
 });

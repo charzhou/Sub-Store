@@ -30,16 +30,23 @@ const PUBLIC_DOH_HOSTS = new Set([
     '120.53.53.53',
 ]);
 const MAX_CACHE_ENTRIES = 1000;
-const MIN_CACHE_TTL_MS = 15 * 1000;
-const MAX_CACHE_TTL_MS = 120 * 1000;
+const DEFAULT_MIN_CACHE_TTL_SEC = 600; // 10 minutes server-side cache floor
+const DEFAULT_MAX_CACHE_TTL_SEC = 1800; // 30 minutes server-side cache ceiling
+const DEFAULT_CLIENT_MIN_TTL_SEC = 300; // 5 minutes minimum TTL returned to clients (prevents 5s re-query storms)
+const STALE_RETENTION_MS = 24 * 60 * 60 * 1000; // keep stale DNS answers up to 24h for error fallback
+const BASE_COOLDOWN_MS = 60 * 1000; // 1 min base backoff on upstream failure / REFUSED
+const MAX_COOLDOWN_MS = 10 * 60 * 1000; // cap backoff at 10 min
 
 const responseCache = new Map();
+const inFlightQueries = new Map();
 const preferredByPool = new Map();
 const upstreamHealth = new Map();
 const runtimeStats = {
     totalQueries: 0,
     cacheHits: 0,
     cacheMisses: 0,
+    staleHits: 0,
+    coalescedHits: 0,
     errors: 0,
     lastQueryAt: null,
 };
@@ -48,23 +55,50 @@ function recordUpstreamHealth(upstream, { ok, latencyMs = 0, error = '' }) {
     const prev = upstreamHealth.get(upstream) || {
         okCount: 0,
         failCount: 0,
+        consecutiveFailures: 0,
         lastOkAt: null,
         lastFailAt: null,
         lastLatencyMs: null,
         lastError: '',
+        cooldownUntil: 0,
     };
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     if (ok) {
         prev.okCount += 1;
-        prev.lastOkAt = now;
+        prev.consecutiveFailures = 0;
+        prev.lastOkAt = nowIso;
         prev.lastLatencyMs = latencyMs;
         prev.lastError = '';
+        prev.cooldownUntil = 0;
     } else {
         prev.failCount += 1;
-        prev.lastFailAt = now;
+        prev.consecutiveFailures += 1;
+        prev.lastFailAt = nowIso;
         prev.lastError = String(error || 'failed');
+        const backoff = Math.min(
+            MAX_COOLDOWN_MS,
+            BASE_COOLDOWN_MS * Math.pow(2, Math.min(prev.consecutiveFailures - 1, 4)),
+        );
+        prev.cooldownUntil = nowMs + backoff;
     }
     upstreamHealth.set(upstream, prev);
+}
+
+function isUpstreamCoolingDown(upstream, nowMs = Date.now()) {
+    const h = upstreamHealth.get(upstream);
+    return Boolean(h && h.cooldownUntil && h.cooldownUntil > nowMs);
+}
+
+function getMinCacheTtlMs() {
+    const sec = Number(readEnv('SUB_STORE_DOH_MIN_TTL_SEC'));
+    const valid = Number.isFinite(sec) && sec >= 0 ? sec : DEFAULT_MIN_CACHE_TTL_SEC;
+    return valid * 1000;
+}
+
+function getClientMinTtlSec() {
+    const sec = Number(readEnv('SUB_STORE_DOH_CLIENT_TTL_SEC'));
+    return Number.isFinite(sec) && sec >= 0 ? sec : DEFAULT_CLIENT_MIN_TTL_SEC;
 }
 
 function isPublicDohUrl(urlStr) {
@@ -635,11 +669,43 @@ function rewriteTransactionId(cachedBuf, requestBuf) {
     return copy;
 }
 
+/**
+ * Clamps answer record TTLs in a DNS wireformat response to at least `minTtlSec`
+ * (or exact `fixedTtlSec` for stale responses) so clients do not hammer DoH every 5 seconds.
+ */
+export function clampDnsResponseTtl(dnsResp, minTtlSec = DEFAULT_CLIENT_MIN_TTL_SEC, { fixed = false } = {}) {
+    const buf = Buffer.from(dnsResp);
+    if (buf.length < 12 || minTtlSec <= 0) return buf;
+
+    const qdCount = buf.readUInt16BE(4);
+    const anCount = buf.readUInt16BE(6);
+    let offset = 12;
+
+    for (let q = 0; q < qdCount; q++) {
+        offset = skipDnsName(buf, offset);
+        if (offset < 0 || offset + 4 > buf.length) return buf;
+        offset += 4;
+    }
+
+    for (let a = 0; a < anCount; a++) {
+        offset = skipDnsName(buf, offset);
+        if (offset < 0 || offset + 10 > buf.length) break;
+        const currentTtl = buf.readUInt32BE(offset + 4);
+        const rdLen = buf.readUInt16BE(offset + 8);
+        if (offset + 10 + rdLen > buf.length) break;
+        if (fixed || currentTtl < minTtlSec) {
+            buf.writeUInt32BE(minTtlSec, offset + 4);
+        }
+        offset += 10 + rdLen;
+    }
+    return buf;
+}
+
 function pruneCacheIfNeeded() {
     if (responseCache.size < MAX_CACHE_ENTRIES) return;
     const now = Date.now();
     for (const [k, v] of responseCache.entries()) {
-        if (v.expiresAt <= now) responseCache.delete(k);
+        if ((v.staleUntil || v.expiresAt) <= now) responseCache.delete(k);
     }
     if (responseCache.size >= MAX_CACHE_ENTRIES) {
         const firstKey = responseCache.keys().next().value;
@@ -650,11 +716,14 @@ function pruneCacheIfNeeded() {
 export function clearDohRuntimeState() {
     const cleared = responseCache.size;
     responseCache.clear();
+    inFlightQueries.clear();
     preferredByPool.clear();
     upstreamHealth.clear();
     runtimeStats.totalQueries = 0;
     runtimeStats.cacheHits = 0;
     runtimeStats.cacheMisses = 0;
+    runtimeStats.staleHits = 0;
+    runtimeStats.coalescedHits = 0;
     runtimeStats.errors = 0;
     runtimeStats.lastQueryAt = null;
     return cleared;
@@ -664,6 +733,10 @@ export function flushDohCache() {
     const cleared = responseCache.size;
     responseCache.clear();
     preferredByPool.clear();
+    for (const h of upstreamHealth.values()) {
+        h.cooldownUntil = 0;
+        h.consecutiveFailures = 0;
+    }
     return cleared;
 }
 
@@ -774,96 +847,148 @@ export async function resolveDohQuery(
     const question = extractDnsQuestion(rawQuery);
     const expectedQtype = question?.qtype || 1;
     const cacheKey = getCacheKey(question, clientIp);
+    const nowMs = Date.now();
 
-    if (cacheKey) {
-        const cached = responseCache.get(cacheKey);
-        if (cached && cached.expiresAt > Date.now()) {
-            runtimeStats.cacheHits += 1;
-            return {
-                status: 200,
-                body: rewriteTransactionId(cached.body, rawQuery),
-                upstream: cached.upstream,
-                cacheStatus: 'HIT',
-            };
-        }
-    }
-
-    const enrichedQuery = injectEcs(rawQuery, clientIp);
-    const b64Query = base64UrlEncode(enrichedQuery);
-    const candidates =
-        Array.isArray(upstreams) && upstreams.length > 0
-            ? upstreams
-            : getCandidateUpstreams({
-                  qname: question?.name || '',
-                  selfHost,
-              });
-
-    const poolKey = candidates.join('|');
-    let winner = null;
-
-    // Fast path: try this pool's previously healthy upstream first
-    const sticky = preferredByPool.get(poolKey);
-    if (sticky && candidates.includes(sticky)) {
-        try {
-            winner = await querySingleUpstream(
-                sticky,
-                b64Query,
-                expectedQtype,
-                timeoutMs,
-                fetchImpl,
-            );
-        } catch {
-            preferredByPool.delete(poolKey);
-        }
-    }
-
-    // Parallel probe across pool candidates so dead upstreams never stall healthy ones
-    if (!winner && candidates.length > 0) {
-        try {
-            winner = await Promise.any(
-                candidates.map((u) =>
-                    querySingleUpstream(
-                        u,
-                        b64Query,
-                        expectedQtype,
-                        timeoutMs,
-                        fetchImpl,
-                    ),
-                ),
-            );
-        } catch {
-            winner = null;
-        }
-    }
-
-    if (winner) {
-        runtimeStats.cacheMisses += 1;
-        preferredByPool.set(poolKey, winner.upstream);
-        if (cacheKey) {
-            pruneCacheIfNeeded();
-            const ttlMs = Math.min(
-                MAX_CACHE_TTL_MS,
-                Math.max(MIN_CACHE_TTL_MS, winner.check.minTtl * 1000),
-            );
-            responseCache.set(cacheKey, {
-                body: winner.respBuf,
-                upstream: winner.upstream,
-                expiresAt: Date.now() + ttlMs,
-            });
-        }
+    const cachedEntry = cacheKey ? responseCache.get(cacheKey) : null;
+    if (cachedEntry && cachedEntry.expiresAt > nowMs) {
+        runtimeStats.cacheHits += 1;
         return {
             status: 200,
-            body: rewriteTransactionId(winner.respBuf, rawQuery),
-            upstream: winner.upstream,
-            cacheStatus: 'MISS',
+            body: rewriteTransactionId(cachedEntry.body, rawQuery),
+            upstream: cachedEntry.upstream,
+            cacheStatus: 'HIT',
         };
     }
 
-    runtimeStats.errors += 1;
-    return {
-        status: 502,
-        body: Buffer.from('All upstream DoH servers failed'),
-        upstream: null,
-        cacheStatus: 'ERROR',
+    // Singleflight: coalesce concurrent identical queries into one upstream request
+    if (cacheKey && inFlightQueries.has(cacheKey)) {
+        runtimeStats.coalescedHits += 1;
+        const shared = await inFlightQueries.get(cacheKey);
+        return {
+            ...shared,
+            body:
+                shared.status === 200
+                    ? rewriteTransactionId(shared.body, rawQuery)
+                    : shared.body,
+        };
+    }
+
+    const executeUpstreamLookup = async () => {
+        const enrichedQuery = injectEcs(rawQuery, clientIp);
+        const b64Query = base64UrlEncode(enrichedQuery);
+        const candidates =
+            Array.isArray(upstreams) && upstreams.length > 0
+                ? upstreams
+                : getCandidateUpstreams({
+                      qname: question?.name || '',
+                      selfHost,
+                  });
+
+        const poolKey = candidates.join('|');
+        const activeCandidates = candidates.filter(
+            (u) => !isUpstreamCoolingDown(u),
+        );
+        let winner = null;
+
+        // Fast path: try this pool's previously healthy upstream first if not cooling down
+        const sticky = preferredByPool.get(poolKey);
+        if (sticky && activeCandidates.includes(sticky)) {
+            try {
+                winner = await querySingleUpstream(
+                    sticky,
+                    b64Query,
+                    expectedQtype,
+                    timeoutMs,
+                    fetchImpl,
+                );
+            } catch {
+                preferredByPool.delete(poolKey);
+            }
+        }
+
+        // Parallel probe across remaining non-cooling candidates
+        const remaining = activeCandidates.filter((u) => u !== sticky);
+        if (!winner && remaining.length > 0) {
+            try {
+                winner = await Promise.any(
+                    remaining.map((u) =>
+                        querySingleUpstream(
+                            u,
+                            b64Query,
+                            expectedQtype,
+                            timeoutMs,
+                            fetchImpl,
+                        ),
+                    ),
+                );
+            } catch {
+                winner = null;
+            }
+        }
+
+        if (winner) {
+            runtimeStats.cacheMisses += 1;
+            preferredByPool.set(poolKey, winner.upstream);
+            const clampedBody = clampDnsResponseTtl(
+                winner.respBuf,
+                getClientMinTtlSec(),
+            );
+            if (cacheKey) {
+                pruneCacheIfNeeded();
+                const minTtlMs = getMinCacheTtlMs();
+                const maxTtlMs = Math.max(minTtlMs, DEFAULT_MAX_CACHE_TTL_SEC * 1000);
+                const ttlMs = Math.min(
+                    maxTtlMs,
+                    Math.max(minTtlMs, winner.check.minTtl * 1000),
+                );
+                const now = Date.now();
+                responseCache.set(cacheKey, {
+                    body: clampedBody,
+                    upstream: winner.upstream,
+                    expiresAt: now + ttlMs,
+                    staleUntil: now + STALE_RETENTION_MS,
+                });
+            }
+            return {
+                status: 200,
+                body: rewriteTransactionId(clampedBody, rawQuery),
+                upstream: winner.upstream,
+                cacheStatus: 'MISS',
+            };
+        }
+
+        // Stale-while-error fallback: serve last known good answer instead of 502 retry storm
+        if (cachedEntry && (cachedEntry.staleUntil || 0) > Date.now()) {
+            runtimeStats.staleHits += 1;
+            const staleBody = clampDnsResponseTtl(cachedEntry.body, 60, {
+                fixed: true,
+            });
+            return {
+                status: 200,
+                body: rewriteTransactionId(staleBody, rawQuery),
+                upstream: cachedEntry.upstream,
+                cacheStatus: 'STALE',
+            };
+        }
+
+        runtimeStats.errors += 1;
+        return {
+            status: 502,
+            body: Buffer.from('All upstream DoH servers failed or cooling down'),
+            upstream: null,
+            cacheStatus: 'ERROR',
+        };
     };
+
+    if (!cacheKey) {
+        return executeUpstreamLookup();
+    }
+
+    const promise = executeUpstreamLookup();
+    inFlightQueries.set(cacheKey, promise);
+    try {
+        return await promise;
+    } finally {
+        inFlightQueries.delete(cacheKey);
+    }
 }
