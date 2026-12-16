@@ -410,8 +410,16 @@ export function inspectDnsResponse(dnsResp, expectedQtype = 1) {
     };
 }
 
+function sanitizeDohUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const stripped = raw.trim().split('#')[0].trim();
+    return stripped.startsWith('https://') ? stripped : '';
+}
+
 /**
  * Extracts https:// DoH URLs from `proxy-server-nameserver` in Clash/Mihomo YAML.
+ * Handles inline arrays, multi-line lists, YAML anchors (e.g. `&private_doh`),
+ * and strips Mihomo URL fragments (e.g. `#DIRECT&h3=true`).
  */
 export function extractProxyServerNameserversFromYaml(text) {
     if (typeof text !== 'string' || !text.includes('proxy-server-nameserver')) {
@@ -424,9 +432,15 @@ export function extractProxyServerNameserversFromYaml(text) {
         if (!m) continue;
         const indent = m[1].length;
         const inline = m[2].trim();
-        if (inline) {
+        const inlineWithoutAnchorOrComment = inline
+            .replace(/#.*$/, '')
+            .replace(/&\S+/g, '')
+            .trim();
+
+        if (inlineWithoutAnchorOrComment) {
             for (const u of inline.match(/https:\/\/[^\s'",\]]+/g) || []) {
-                urls.push(u);
+                const clean = sanitizeDohUrl(u);
+                if (clean) urls.push(clean);
             }
         } else {
             for (let j = i + 1; j < lines.length; j++) {
@@ -437,7 +451,8 @@ export function extractProxyServerNameserversFromYaml(text) {
                     break;
                 }
                 for (const u of line.match(/https:\/\/[^\s'",\]]+/g) || []) {
-                    urls.push(u);
+                    const clean = sanitizeDohUrl(u);
+                    if (clean) urls.push(clean);
                 }
             }
         }

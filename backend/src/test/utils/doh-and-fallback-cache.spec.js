@@ -184,6 +184,12 @@ describe('Built-in ECS DoH proxy & persistent fallback cache', function () {
             'https://c.test/dns-query',
             'https://d.test/dns-query',
         ]);
+
+        const anchoredYaml = `dns:\n  proxy-server-nameserver: &private_doh\n    - 'https://e.test/dns-query#DIRECT'\n    - 'https://f.test/dns-query#DIRECT&h3=true'\n  nameserver-policy:\n    node.test: *private_doh\n`;
+        expect(extractProxyServerNameserversFromYaml(anchoredYaml)).to.deep.equal([
+            'https://e.test/dns-query',
+            'https://f.test/dns-query',
+        ]);
     });
 
     it('fails over from dead/sinkholed upstream to healthy upstream and caches by ECS prefix', async function () {
